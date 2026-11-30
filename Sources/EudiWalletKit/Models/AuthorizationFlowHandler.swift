@@ -51,10 +51,7 @@ class ASWebAuthenticationSessionFlowHandler: AuthorizationFlowHandler {
 		let lock = NSLock()
 		return try await withCheckedThrowingContinuation { continuation in
 			var nillableContinuation: CheckedContinuation<URL, Error>? = continuation
-			let authenticationSession = ASWebAuthenticationSession(
-				url: authorizationURL,
-				callbackURLScheme: redirectURI.scheme!
-			) { url, error in
+			let completionHandler: ASWebAuthenticationSession.CompletionHandler = { url, error in
 				lock.lock()
 				defer { lock.unlock() }
 				if let error {
@@ -75,9 +72,46 @@ class ASWebAuthenticationSessionFlowHandler: AuthorizationFlowHandler {
 				nillableContinuation?.resume(returning: url)
 				nillableContinuation = nil
 			}
+			let authenticationSession: ASWebAuthenticationSession
+			do {
+				authenticationSession = try Self.makeSession(
+					authorizationURL: authorizationURL,
+					redirectURI: redirectURI,
+					completionHandler: completionHandler
+				)
+			} catch {
+				nillableContinuation?.resume(throwing: error)
+				nillableContinuation = nil
+				return
+			}
 			authenticationSession.presentationContextProvider = simpleAuthWebContext
 			authenticationSession.start()
 		}
+	}
+
+	private static func makeSession(
+		authorizationURL: URL,
+		redirectURI: URL,
+		completionHandler: @escaping ASWebAuthenticationSession.CompletionHandler
+	) throws -> ASWebAuthenticationSession {
+		guard redirectURI.scheme?.lowercased() == "https" else {
+			return ASWebAuthenticationSession(
+				url: authorizationURL,
+				callbackURLScheme: redirectURI.scheme!,
+				completionHandler: completionHandler
+			)
+		}
+		guard let host = redirectURI.host(), !host.isEmpty else {
+			throw WalletError(description: "HTTPS redirect URI does not include a host", code: .authorizationFailed)
+		}
+		guard #available(iOS 17.4, macOS 14.4, watchOS 10.4, *) else {
+			throw WalletError(description: "HTTPS redirect URI requires iOS 17.4 or later", code: .authorizationFailed)
+		}
+		return ASWebAuthenticationSession(
+			url: authorizationURL,
+			callback: .https(host: host, path: redirectURI.path()),
+			completionHandler: completionHandler
+		)
 	}
 
 	final class PresentationContext: NSObject, ASWebAuthenticationPresentationContextProviding {
