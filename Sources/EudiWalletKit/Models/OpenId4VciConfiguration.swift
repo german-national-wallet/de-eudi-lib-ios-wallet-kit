@@ -188,7 +188,13 @@ extension OpenId4VciConfiguration {
 				case JWSAlgorithm(.RS256).name: .rsa
 				default: .ellipticCurve
 				}
-			let privateKey: SecKey = if let pk = SecKey.getExistingKey(type: type, keyId: privateKeyId) { pk } else { try SecKey.createRandomKey(type: type, bits: bits, keyId: privateKeyId) }
+			let privateKey: SecKey = if let pk = SecKey.getExistingKey(type: type, keyId: privateKeyId) {
+				pk
+			} else if popUsage == .clientAttestation {
+				try SecKey.createSecureEnclaveKey(bits: bits, keyId: privateKeyId)
+			} else {
+				try SecKey.createRandomKey(type: type, bits: bits, keyId: privateKeyId)
+			}
 			signingKeyProxy = .secKey(privateKey)
 			publicKey = try KeyController.generateECDHPublicKey(from: privateKey)
 		}
