@@ -190,10 +190,8 @@ extension OpenId4VciConfiguration {
 				}
 			let privateKey: SecKey = if let pk = SecKey.getExistingKey(type: type, keyId: privateKeyId) {
 				pk
-			} else if popUsage == .clientAttestation {
-				try SecKey.createSecureEnclaveKey(bits: bits, keyId: privateKeyId)
 			} else {
-				try SecKey.createRandomKey(type: type, bits: bits, keyId: privateKeyId)
+				try SecKey.createSecureEnclaveKey(bits: bits, keyId: privateKeyId)
 			}
 			signingKeyProxy = .secKey(privateKey)
 			publicKey = try KeyController.generateECDHPublicKey(from: privateKey)
