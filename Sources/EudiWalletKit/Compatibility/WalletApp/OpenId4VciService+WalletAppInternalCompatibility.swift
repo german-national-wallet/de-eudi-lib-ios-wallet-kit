@@ -6,6 +6,7 @@
 import Foundation
 import OpenID4VCI
 import JOSESwift
+import WalletStorage
 
 extension OpenId4VciService {
 	func makeBindingKeyForWalletAppCompatibility(
@@ -35,7 +36,7 @@ extension OpenId4VciService {
 		}
 	}
 
-	func getKeyAttestationJWTForWalletAppCompatibility(_ publicKeys: [ECPublicKey], nonce: String?) async throws -> KeyAttestationJWT {
+	func getKeyAttestationJWTForWalletAppCompatibility(_ publicKeys: [ECPublicKey], nonce: String?, issueReq: IssueRequest) async throws -> KeyAttestationJWT {
 		guard let additionalOptions = issueReq.keyOptions?.additionalOptions else {
 			throw WalletError(description: "additionalOptions not found", code: .internalError)
 		}

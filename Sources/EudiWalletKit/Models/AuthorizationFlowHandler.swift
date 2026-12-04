@@ -35,61 +35,109 @@ public protocol AuthorizationFlowHandler: Sendable {
 	func authorize(authorizationURL: URL, redirectURI: URL) async throws -> URL
 }
 
+@MainActor
+protocol WebAuthenticationSession {
+	func start() -> Bool
+	func cancel()
+}
+
+extension ASWebAuthenticationSession: WebAuthenticationSession {}
+
 /// Default ``AuthorizationFlowHandler`` that presents the authorization URL in an `ASWebAuthenticationSession`.
 @MainActor
-class ASWebAuthenticationSessionFlowHandler: AuthorizationFlowHandler {
-	private var simpleAuthWebContext: PresentationContext!
+final class ASWebAuthenticationSessionFlowHandler: AuthorizationFlowHandler {
+	typealias SessionFactory = @MainActor (URL, URL, PresentationContext, @escaping @Sendable (URL?, Error?) -> Void) throws -> any WebAuthenticationSession
+
+	private struct ActiveAuthorization {
+		let id: UUID
+		let session: any WebAuthenticationSession
+		let continuation: CheckedContinuation<URL, Error>
+	}
+
+	// Issuers may use different handler instances, but the app presents one authorization browser at a time.
+	private static var activeAuthorization: ActiveAuthorization?
+	private static let presentationContext = PresentationContext()
+	private let makeSession: SessionFactory
+
+	nonisolated init(makeSession: @escaping SessionFactory = { url, redirectURI, context, completion in
+		let session = try ASWebAuthenticationSessionFlowHandler.makeDefaultSession(
+			authorizationURL: url,
+			redirectURI: redirectURI,
+			completionHandler: completion
+		)
+		session.presentationContextProvider = context
+		return session
+	}) {
+		self.makeSession = makeSession
+	}
 
 	public func authorize(authorizationURL: URL, redirectURI: URL) async throws -> URL {
+		try Task.checkCancellation()
+		guard redirectURI.scheme != nil else {
+			throw WalletError(description: "Authorization redirect URI does not include a scheme", code: .authorizationFailed)
+		}
 		#if os(iOS)
 			if let scene = UIApplication.shared.connectedScenes.first {
 				let activateState = scene.activationState
 				if activateState != .foregroundActive { try await Task.sleep(nanoseconds: 1_000_000_000) }
 			}
 		#endif
-		simpleAuthWebContext = PresentationContext()
-		let lock = NSLock()
-		return try await withCheckedThrowingContinuation { continuation in
-			var nillableContinuation: CheckedContinuation<URL, Error>? = continuation
-			let completionHandler: ASWebAuthenticationSession.CompletionHandler = { url, error in
-				lock.lock()
-				defer { lock.unlock() }
-				if let error {
-					nillableContinuation?.resume(throwing: WalletError.authRequestFailed(error: error))
-					nillableContinuation = nil
+		let id = UUID()
+		let redirect: URL = try await withTaskCancellationHandler {
+			try Task.checkCancellation()
+			return try await withCheckedThrowingContinuation { continuation in
+				if let active = Self.activeAuthorization {
+					Self.cancelAuthorization(id: active.id)
+				}
+				let session: any WebAuthenticationSession
+				do {
+					session = try makeSession(authorizationURL, redirectURI, Self.presentationContext) { url, error in
+						Task { @MainActor in
+							guard let authorization = Self.takeAuthorization(id: id) else { return }
+							if let error {
+								authorization.continuation.resume(throwing: WalletError.authRequestFailed(error: error))
+							} else if let url {
+								authorization.continuation.resume(returning: url)
+							} else {
+								authorization.continuation.resume(throwing: WalletError(
+									description: "Authorization response does not include a url",
+									code: .authorizationFailed
+								))
+							}
+						}
+					}
+				} catch {
+					continuation.resume(throwing: error)
 					return
 				}
-				guard let url else {
-					nillableContinuation?.resume(
-						throwing: WalletError(
-							description: "Authorization response does not include a url",
-							code: .authorizationFailed
-						)
-					)
-					nillableContinuation = nil
-					return
+				Self.activeAuthorization = ActiveAuthorization(id: id, session: session, continuation: continuation)
+				if !session.start() {
+					Self.takeAuthorization(id: id)?.continuation.resume(throwing: WalletError(
+						description: "Unable to start web authentication session",
+						code: .authorizationFailed
+					))
 				}
-				nillableContinuation?.resume(returning: url)
-				nillableContinuation = nil
 			}
-			let authenticationSession: ASWebAuthenticationSession
-			do {
-				authenticationSession = try Self.makeSession(
-					authorizationURL: authorizationURL,
-					redirectURI: redirectURI,
-					completionHandler: completionHandler
-				)
-			} catch {
-				nillableContinuation?.resume(throwing: error)
-				nillableContinuation = nil
-				return
-			}
-			authenticationSession.presentationContextProvider = simpleAuthWebContext
-			authenticationSession.start()
+		} onCancel: {
+			Task { @MainActor in Self.cancelAuthorization(id: id) }
 		}
+		try Task.checkCancellation()
+		return redirect
 	}
 
-	private static func makeSession(
+	private static func cancelAuthorization(id: UUID) {
+		guard let authorization = takeAuthorization(id: id) else { return }
+		authorization.session.cancel()
+		authorization.continuation.resume(throwing: CancellationError())
+	}
+
+	private static func takeAuthorization(id: UUID) -> ActiveAuthorization? {
+		guard let authorization = activeAuthorization, authorization.id == id else { return nil }
+		activeAuthorization = nil
+		return authorization
+	}
+
+	static func makeDefaultSession(
 		authorizationURL: URL,
 		redirectURI: URL,
 		completionHandler: @escaping ASWebAuthenticationSession.CompletionHandler

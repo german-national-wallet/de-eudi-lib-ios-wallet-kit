@@ -13,7 +13,7 @@ import WalletStorage
 extension OpenId4VciService {
 	func issuePAR(_ docTypeIdentifier: DocTypeIdentifier, credentialOptions: CredentialOptions?, keyOptions: KeyOptions? = nil, promptMessage: String? = nil) async throws -> WalletStorage.Document? {
 		let usedCredentialOptions = try await validateCredentialOptions(docTypeIdentifier: docTypeIdentifier, credentialOptions: credentialOptions)
-		try await prepareIssuing(
+		let issueReq = try await prepareIssuing(
 			id: UUID().uuidString,
 			docTypeIdentifier: docTypeIdentifier,
 			displayName: nil,
@@ -30,10 +30,9 @@ extension OpenId4VciService {
 
 		let issuer = try await getIssuerForWalletAppCompatibility(offer: offer, useDpop: false)
 		let parPlaced = try await issuer.prepareAuthorizationRequest(credentialOffer: offer)
-		authRequested = parPlaced
 
 		let metadataKey = UUID().uuidString
-		Self.credentialOfferCache[metadataKey] = offer
+		Self.cacheCredentialOffer(offer, for: metadataKey)
 
 		let outcome = IssuanceOutcome.pending(
 			PendingIssuanceModel(
@@ -64,10 +63,10 @@ extension OpenId4VciService {
 		guard case .presentation_request_url = model.pendingReason else {
 			throw WalletError(description: "Unknown pending reason: \(model.pendingReason)", code: .issuanceRequestFailed)
 		}
-		if Self.credentialOfferCache[model.metadataKey] == nil, let cachedOffer = Self.credentialOfferCache.values.first {
-			Self.credentialOfferCache[model.metadataKey] = cachedOffer
+		if Self.credentialOffer(for: model.metadataKey) == nil, let cachedOffer = Self.anyCachedCredentialOffer() {
+			Self.cacheCredentialOffer(cachedOffer, for: model.metadataKey)
 		}
-		guard let offer = Self.credentialOfferCache[model.metadataKey] else {
+		guard let offer = Self.credentialOffer(for: model.metadataKey) else {
 			throw WalletError(description: "Pending issuance cannot be completed", code: .issuanceRequestFailed)
 		}
 
@@ -152,7 +151,7 @@ extension OpenId4VciService {
 						credentialOptions: docType.credentialOptions,
 						offer: offer
 					)
-					try await service.prepareIssuing(
+					var issueReq = try await service.prepareIssuing(
 						id: UUID().uuidString,
 						docTypeIdentifier: docType.docTypeIdentifier!,
 						displayName: index > 0 ? nil : docTypes.map(\.displayName).joined(separator: ", "),
@@ -161,8 +160,8 @@ extension OpenId4VciService {
 						disablePrompt: index > 0,
 						promptMessage: promptMessage
 					)
-					await service.setAdditionalOptions(docType.identifier ?? "")
-					let (bindingKeys, publicKeys) = try await service.initSecurityKeys(credentialConfigurations[index], clientId: issuer.config.client.id)
+					issueReq.keyOptions?.additionalOptions = Data((docType.identifier ?? "").utf8)
+					let (bindingKeys, publicKeys) = try await service.initSecurityKeys(credentialConfigurations[index], clientId: issuer.config.client.id, issueReq: &issueReq)
 					let outcome = try await service.issueDocumentByOfferUrl(
 						issuer: issuer,
 						offer: offer,
@@ -177,7 +176,7 @@ extension OpenId4VciService {
 						issueOutcome: outcome,
 						docType: docType.docTypeOrVct,
 						format: credentialConfigurations[index].format,
-						issueReq: service.issueReq,
+						issueReq: issueReq,
 						deleteId: nil,
 						issuerName: issuerName,
 						issuerIdentifier: issuerIdentifier,
@@ -193,10 +192,6 @@ extension OpenId4VciService {
 			try? await storage.removePendingOrDeferredDoc(id: pendingDoc.id)
 			return documents
 		}
-	}
-
-	private func setAdditionalOptions(_ value: String) {
-		issueReq.keyOptions?.additionalOptions = Data(value.utf8)
 	}
 
 	func getCredentialsWithRefreshToken(docTypeIdentifiers: [DocTypeIdentifier], authorized: AuthorizedRequest, issuerDPopConstructorParam: IssuerDPoPConstructorParam, docIds: [String], credentialOptions: CredentialOptions?, keyOptions: KeyOptions? = nil, promptMessage: String? = nil, forceRefreshToken: Bool = false) async throws -> ([WalletStorage.Document], AuthorizedRequest) {
@@ -258,6 +253,12 @@ extension OpenId4VciService {
 			throw RefreshAuthorizationError.reauthorizationRequired(statusCode: code, description: "\(error)")
 		}
 
+		var inheritedLifetimes = [AuthorizationLifetime?]()
+		for docId in docIds {
+			let metadata = try? await storageService.loadDocumentMetadata(id: docId, status: .issued)
+			inheritedLifetimes.append(metadata?.storedAuthorizationLifetime)
+		}
+
 		let uiCulture = self.uiCulture
 		let config = self.config
 		let networking = self.networking
@@ -273,6 +274,7 @@ extension OpenId4VciService {
 			for (index, docTypeIdentifier) in docTypeIdentifiers.enumerated() {
 				let configuration = credentialConfigurations[index]
 				let deleteId = docIds[index]
+				let inheritedLifetime = inheritedLifetimes[index]
 				group.addTask {
 					let service = try OpenId4VciService(
 						uiCulture: uiCulture,
@@ -288,7 +290,7 @@ extension OpenId4VciService {
 						credentialOptions: credentialOptions,
 						offer: offer
 					)
-					try await service.prepareIssuing(
+					var issueReq = try await service.prepareIssuing(
 						id: UUID().uuidString,
 						docTypeIdentifier: docTypeIdentifier,
 						displayName: nil,
@@ -297,8 +299,8 @@ extension OpenId4VciService {
 						disablePrompt: index > 0,
 						promptMessage: promptMessage
 					)
-					await service.setAdditionalOptions(configuration.configurationIdentifier.value)
-					let (bindingKeys, publicKeys) = try await service.initSecurityKeys(configuration, clientId: issuer.config.client.id)
+					issueReq.keyOptions?.additionalOptions = Data(configuration.configurationIdentifier.value.utf8)
+					let (bindingKeys, publicKeys) = try await service.initSecurityKeys(configuration, clientId: issuer.config.client.id, issueReq: &issueReq)
 					let outcome = try await service.issueDocumentByOfferUrl(
 						issuer: issuer,
 						offer: offer,
@@ -312,8 +314,9 @@ extension OpenId4VciService {
 						issueOutcome: outcome,
 						docType: docTypeIdentifier.docType,
 						format: configuration.format,
-						issueReq: service.issueReq,
-						deleteId: deleteId
+						issueReq: issueReq,
+						deleteId: deleteId,
+						lifetimeSource: .inherited(inheritedLifetime)
 					)
 				}
 			}
