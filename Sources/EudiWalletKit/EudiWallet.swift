@@ -38,6 +38,7 @@ import struct MdocDataModel18013.StatusList
 public final class EudiWallet: ObservableObject, @unchecked Sendable {
 	private static let loggingBootstrapLock = NSLock()
 	nonisolated(unsafe) private static var didBootstrapLoggingSystem = false
+	nonisolated(unsafe) public static var additionalLogHandler: (@Sendable (String) -> LogHandler)?
 
 	/// Storage manager instance
 	public private(set) var storage: StorageManager!
@@ -179,6 +180,7 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 		let logFileName = configuration.logFileName
 		#endif
 		let osLogSubsystem = configuration.osLogSubsystem
+		let additionalLogHandler = Self.additionalLogHandler
 		LoggingSystem.bootstrap { label in
 			let fileHandler: FileLogHandler?
 			#if canImport(UIKit)
@@ -192,10 +194,12 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 			#else
 				fileHandler = nil
 			#endif
-			return WalletLogHandlerFactory.make(
+			let walletLogHandler = WalletLogHandlerFactory.make(
 				label: label, osLogSubsystem: osLogSubsystem,
 				includeStandardOutput: _isDebugAssertConfiguration(), fileHandler: fileHandler
 			)
+			guard let additionalLogHandler else { return walletLogHandler }
+			return MultiplexLogHandler([additionalLogHandler(label), walletLogHandler])
 		}
 		didBootstrapLoggingSystem = true
 	}

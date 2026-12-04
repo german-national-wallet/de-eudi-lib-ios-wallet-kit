@@ -251,6 +251,10 @@ public actor OpenId4VciService {
 		metadataCache.withLock { $0.offers[key] = offer }
 	}
 
+	static func anyCachedCredentialOffer() -> CredentialOffer? {
+		metadataCache.withLock { $0.offers.values.first }
+	}
+
 	/// Clear the issuer and authorization server metadata caches
 	static func clearIssuerAndAuthorizationMetadataCache() {
 		Self.metadataCache.withLock {
@@ -1018,7 +1022,7 @@ public actor OpenId4VciService {
 		}
 
 		let requestOutcome = try await Self.withPlainJwtProofFallback(bindingKeys: bindingKeys) { keys in
-			try await issuer.requestCredential(request: authorized, bindingKeys: keys, requestPayload: payload) { Issuer.createResponseEncryptionSpec($0) }
+			try await issuer.requestCredential(request: authorized, bindingKeys: keys, requestPayload: payload)
 		}
 		switch requestOutcome {
 		case .success(let response):
@@ -1151,7 +1155,7 @@ public actor OpenId4VciService {
 		return try await poll(authorized: refreshedAuthorization)
 	}
 
-	private func refreshAuthorization(issuer: Issuer, authorized: AuthorizedRequest, configuration: CredentialConfiguration, forceRefreshToken: Bool) async throws -> AuthorizedRequest {
+	func refreshAuthorization(issuer: Issuer, authorized: AuthorizedRequest, configuration: CredentialConfiguration, forceRefreshToken: Bool) async throws -> AuthorizedRequest {
 		guard authorized.isAccessTokenExpired() || forceRefreshToken,
 			let refreshToken = authorized.refreshToken, let previousToken = refreshToken.refreshToken else { return authorized }
 		if let refreshTokenExpiresIn = refreshToken.expiresIn,
@@ -1257,7 +1261,7 @@ public actor OpenId4VciService {
 		logger.info("Received a deferred issuance response; retrying issuance", metadata: ["transaction.id": "\(String(describing: transactionId.value), sensitivity: .sensitive)"])
 		let isResponseEncryptionSupported = if case .notSupported = await issuer.issuerMetadata.credentialResponseEncryption { false } else { true }
 		if let derKeyData, isResponseEncryptionSupported {
-			await issuer.setDeferredResponseEncryptionSpec(Issuer.createResponseEncryptionSpec(issuer.issuerMetadata.credentialResponseEncryption, privateKeyData: derKeyData))
+			await issuer.setDeferredResponseEncryptionSpec(issuer.responseEncryptionSpec(privateKeyData: derKeyData))
 		}
 		// The library encrypts the request with the key from the issuer metadata, as for the credential request.
 		let deferredRequestResponse = try await issuer.requestDeferredCredential(request: authorized, transactionId: transactionId, dPopNonce: nil)
@@ -1678,7 +1682,7 @@ fileprivate extension URL {
 }
 
 // RFC 9207: OpenID4VCI keeps these accessors internal, so mirror them for requests the kit builds itself
-fileprivate extension IdentityAndAccessManagementMetadata {
+extension IdentityAndAccessManagementMetadata {
 	var issuerURL: URL? {
 		switch self {
 		case .oidc(let metaData): metaData.issuer.flatMap(URL.init(string:))
