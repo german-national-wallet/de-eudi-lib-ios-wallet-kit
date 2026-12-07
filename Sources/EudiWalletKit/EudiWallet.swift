@@ -24,6 +24,7 @@ import CryptoKit
 import StatiumSwift
 import SwiftCBOR
 import Logging
+import SensitivityAttribute
 // ios specific imports
 #if canImport(UIKit)
 import UIKit
@@ -44,7 +45,7 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 	/// Trust Mark manager, available when a Trust Mark source is configured.
 	public let trustMarkManager: TrustMarkManager?
 	/// Wallet configuration
-	public var eudiWalletConfig: EudiWalletConfiguration { didSet { try? initializeLogging() } }
+	public var eudiWalletConfig: EudiWalletConfiguration
 	/// Trust configuration describing where trust anchors come from and how trust failures are handled.
 	public var trustConfig: TrustConfiguration {
 		didSet { statusTokenCache = StatusListTokenCache() }
@@ -108,6 +109,8 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 		trustMarkSource: TrustMarkSource? = nil
 	) throws {
 		try Self.validateServiceParams(serviceName: eudiWalletConfig.serviceName)
+		try openID4VciConfigurations?.values.forEach(OpenId4VciService.validateConfiguration)
+		Self.initializeLogging(eudiWalletConfig)
 		self.eudiWalletConfig = eudiWalletConfig
 		self.trustConfig = trustConfig
 		self.trustMarkManager = trustMarkSource.map { TrustMarkManager(source: $0, networking: networking ?? URLSession.shared) }
@@ -132,7 +135,6 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 			SecureAreaRegistry.shared.register(secureArea: SoftwareSecureArea.create(storage: kcSks))
 		}
 		if let openID4VciConfigurations { try registerOpenId4VciServices(openID4VciConfigurations) }
-		try? initializeLogging()
 	}
 
 	/// Helper method to return a file URL from a file name.
@@ -169,33 +171,37 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 		try FileManager.default.removeItem(at: logFileURL)
 	}
 
-	private static func shouldBootstrapLoggingSystem() -> Bool {
+	private static func initializeLogging(_ configuration: EudiWalletConfiguration) {
 		loggingBootstrapLock.lock()
 		defer { loggingBootstrapLock.unlock() }
-		guard !didBootstrapLoggingSystem else { return false }
-		didBootstrapLoggingSystem = true
-		return true
-	}
+		guard !didBootstrapLoggingSystem else { return }
 
-	private func initializeLogging() throws {
-		guard Self.shouldBootstrapLoggingSystem() else { return }
-		LoggingSystem.bootstrap { [logFileName = eudiWalletConfig.logFileName, additionalLogHandler = Self.additionalLogHandler] label in
-			var handlers:[LogHandler] = additionalLogHandler.map { [$0(label)] } ?? []
-			if _isDebugAssertConfiguration() {
-				handlers.append(StreamLogHandler.standardOutput(label: label))
-			}
+		#if canImport(UIKit)
+		let logFileName = configuration.logFileName
+		#endif
+		let osLogSubsystem = configuration.osLogSubsystem
+		let additionalLogHandler = Self.additionalLogHandler
+		LoggingSystem.bootstrap { label in
+			let fileHandler: FileLogHandler?
 			#if canImport(UIKit)
 				if let logFileName {
 					do {
 						let logFileURL = try Self.getLogFileURL(logFileName)
 						guard let logFileURL else { throw WalletError(description: "Cannot create URL for file name \(logFileName)", code: .fileAccessError) }
-						let fileLogger = try FileLogging(to: logFileURL)
-						handlers.append(FileLogHandler(label: label, fileLogger: fileLogger))
+						fileHandler = try FileLogHandler(label: label, localFile: logFileURL)
 					} catch { fatalError("Logging setup failed: \(error.localizedDescription)") }
-				}
+				} else { fileHandler = nil }
+			#else
+				fileHandler = nil
 			#endif
-			return MultiplexLogHandler(handlers)
+			let walletLogHandler = WalletLogHandlerFactory.make(
+				label: label, osLogSubsystem: osLogSubsystem,
+				includeStandardOutput: _isDebugAssertConfiguration(), fileHandler: fileHandler
+			)
+			guard let additionalLogHandler else { return walletLogHandler }
+			return MultiplexLogHandler([additionalLogHandler(label), walletLogHandler])
 		}
+		didBootstrapLoggingSystem = true
 	}
 
 	/// Register OpenID4VCI services for each configuration.
@@ -245,14 +251,20 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 	///   - credentialOptions: Credential options specifying batch size and credential policy. If nil, defaults are fetched from issuer metadata.
 	///   - keyOptions: Key options (secure area name and other options) for the document issuing (optional)
 	///   - promptMessage: Prompt message for biometric authentication (optional)
+	///   - additionalAuthorizationParameters: custom OAuth/OpenID authorization request parameters to be included in the Authorization Request or Pushed Authorization Request (PAR) (optional)
 	/// - Returns: An ``IssuerResponse`` with the issued documents (saved in storage), the decoded issuer registration policy and any WRP registration certificate warnings.
-	@available(*, deprecated, message: "Use issueDocuments(issuerName:, configuration:, promptMessage:)")
-	@discardableResult public func issueDocuments(issuerName: String, docTypeIdentifiers: [DocTypeIdentifier], credentialOptions: CredentialOptions? = nil, keyOptions: KeyOptions? = nil, promptMessage: String? = nil) async throws -> IssuerResponse {
+	@available(*, deprecated, message: "Use issueDocuments(issuerName:, configuration:, promptMessage:, additionalAuthorizationParameters:)")
+	@discardableResult public func issueDocuments(issuerName: String, docTypeIdentifiers: [DocTypeIdentifier], credentialOptions: CredentialOptions? = nil, keyOptions: KeyOptions? = nil, promptMessage: String? = nil, additionalAuthorizationParameters: [String: String]? = nil) async throws -> IssuerResponse {
 		let configuration: [DocumentIssuanceConfiguration] = docTypeIdentifiers.map {
 			.init(docTypeIdentifier: $0, credentialOptions: credentialOptions, keyOptions: keyOptions)
 		}
 		
-		return try await issueDocuments(issuerName: issuerName, configuration: configuration, promptMessage: promptMessage)
+		return try await issueDocuments(
+			issuerName: issuerName,
+			configuration: configuration,
+			promptMessage: promptMessage,
+			additionalAuthorizationParameters: additionalAuthorizationParameters
+		)
 	}
 	
 	/// Issue multiple documents using OpenId4Vci protocol
@@ -262,14 +274,16 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 	///   - issuerName: The name of the issuer service
 	///   - configuration: Per issuance document configuration defining ``DocTypeIdentifier``, CredentialOptions and KeyOptions
 	///   - promptMessage: Prompt message for biometric authentication (optional)
+	///   - additionalAuthorizationParameters: custom OAuth/OpenID authorization request parameters to be included in the Authorization Request or Pushed Authorization Request (PAR) (optional)
 	/// - Returns: An ``IssuerResponse`` with the issued documents (saved in storage), the decoded issuer registration policy and any WRP registration certificate warnings.
-	@discardableResult public func issueDocuments(issuerName: String, configuration: [DocumentIssuanceConfiguration], promptMessage: String? = nil) async throws -> IssuerResponse {
+	@discardableResult public func issueDocuments(issuerName: String, configuration: [DocumentIssuanceConfiguration], promptMessage: String? = nil, additionalAuthorizationParameters: [String: String]? = nil) async throws -> IssuerResponse {
 		OpenId4VciService.clearIssuerAndAuthorizationMetadataCache()
 		localAuthenticationContext = ThreadSafeAuthContext()
 		let vciService = try await resolveVCIService(issuerName: issuerName)
 		let documents = try await vciService.issueDocumentsWithResults(
 			configuration: configuration,
-			promptMessage: promptMessage
+			promptMessage: promptMessage,
+			additionalAuthorizationParameters: additionalAuthorizationParameters
 		)
 		return IssuerResponse(documents: documents.documents, failures: documents.failures, wrpIssuerWarnings: await vciService.wrpIssuerWarnings, wrpIssuerPolicy: await vciService.wrpIssuerPolicy)
 	}
@@ -312,6 +326,18 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 		return docMetadata
 	}
 
+	/// Returns the lifetime of the authorization behind a document's refresh token.
+	///
+	/// Documents issued in a batch get new credentials with the refresh token, so the validity of the credential stored at a
+	/// given time says little about the document. The authorization's lifetime does not change on reissuance with refreshed
+	/// tokens, so wallets can show it instead.
+	/// - Parameter documentId: The document identifier.
+	/// - Returns: The lifetime, or `nil` if the document was issued without a refresh token or stored before lifetimes were kept.
+	/// - Throws: If document metadata is not found.
+	public func getAuthorizationLifetime(documentId: WalletStorage.Document.ID) async throws -> AuthorizationLifetime? {
+		try await getDocumentMetadata(documentId: documentId).storedAuthorizationLifetime
+	}
+
 	/// Returns stored credential options for a previously issued document.
 	/// - Parameter documentId: The document identifier.
 	/// - Returns: The credential options persisted in document metadata.
@@ -337,6 +363,7 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 	///   - keyOptions: Key options (secure area name and other options) for the document. If nil, the options from the original issuance metadata are used.
 	///   - promptMessage: Prompt message for biometric authentication (optional).
 	///   - backgroundOnly: When `true`, reissuance proceeds only if stored authorization data is available (no user interaction). Throws if authorization data is absent. Defaults to `false`.
+	///   - additionalAuthorizationParameters: custom OAuth/OpenID authorization request parameters to be included in the Authorization Request or Pushed Authorization Request (PAR) (optional)
 	/// - Returns: An ``IssuerResponse`` with the reissued document (saved in storage), the decoded issuer registration policy and any WRP registration certificate warnings.
 	/// - Throws: An error if the document metadata is not found, if `backgroundOnly` is `true` and no stored authorization data exists, or if reissuance fails.
 	@discardableResult public func reissueDocument(
@@ -344,7 +371,8 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 		credentialOptions: CredentialOptions? = nil,
 		keyOptions: KeyOptions? = nil,
 		promptMessage: String? = nil,
-		backgroundOnly: Bool = false
+		backgroundOnly: Bool = false,
+		additionalAuthorizationParameters: [String: String]? = nil
 	) async throws -> IssuerResponse {
 		OpenId4VciService.clearIssuerAndAuthorizationMetadataCache()
 		let docMetadata = try await getDocumentMetadata(documentId: documentId)
@@ -357,7 +385,16 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 		}
 		let resolvedCredentialOptions = credentialOptions ?? docMetadata.credentialOptions
 		let resolvedKeyOptions = keyOptions ?? docMetadata.keyOptions
-		let reissued = try await vciService.reissueDocument(documentId: documentId, docMetadata: docMetadata, authorized: authorized, credentialOptions: resolvedCredentialOptions, keyOptions: resolvedKeyOptions, promptMessage: promptMessage, backgroundOnly: backgroundOnly)
+		let reissued = try await vciService.reissueDocument(
+			documentId: documentId,
+			docMetadata: docMetadata,
+			authorized: authorized,
+			credentialOptions: resolvedCredentialOptions,
+			keyOptions: resolvedKeyOptions,
+			promptMessage: promptMessage,
+			backgroundOnly: backgroundOnly,
+			additionalAuthorizationParameters: additionalAuthorizationParameters
+		)
 		return IssuerResponse(documents: reissued, wrpIssuerWarnings: await vciService.wrpIssuerWarnings, wrpIssuerPolicy: await vciService.wrpIssuerPolicy)
 	}
 
@@ -377,13 +414,13 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 
 	/// Request a deferred issuance based on a stored deferred document. On success, the deferred document is replaced with the issued document.
 	///
-	/// The caller does not need to reload documents, storage manager collections are updated.
+	/// If issuance is still pending, the updated deferred document is saved and published.
 	/// - Parameters:
 	///   - issuerName: The name of the issuer service
 	///   - deferredDoc: A stored document with deferred status
 	///   - credentialOptions: Credential options specifying batch size and credential policy for the deferred document
 	///   - keyOptions: Key options (secure area name and other options) for the document issuing (optional)
-	/// - Returns: The issued document in case it was approved in the backend and the deferred data are valid, otherwise a deferred status document
+	/// - Returns: The issued document in case it was approved in the backend and the deferred data are valid, otherwise the updated deferred document
 	@discardableResult public func requestDeferredIssuance(issuerName: String, deferredDoc: WalletStorage.Document, credentialOptions: CredentialOptions, keyOptions: KeyOptions? = nil) async throws -> WalletStorage.Document {
 		let vciService = try await resolveVCIService(issuerName: issuerName)
 		return try await vciService.requestDeferredIssuance(deferredDoc: deferredDoc, credentialOptions: credentialOptions, keyOptions: keyOptions)
@@ -407,7 +444,7 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 	// Get fallback service or create new config
 	func autoRegisterVciConfiguration(_ urlString: String, _ authFlowRedirectionURI: URL?) async throws -> OpenId4VciService {
 		// Todo: validate tot pre-registered isser by a trusted list
-		logger.warning("Issuer for url \(urlString) not registered.")
+		logger.warning("Issuer URL is unregistered", metadata: ["issuer.url": "\(urlString, sensitivity: .sensitive)"])
 		let fallbackService = OpenId4VCIServiceRegistry.shared.getAllServices().first
 		var config: OpenId4VciConfiguration
 		if let fallbackService {
@@ -422,13 +459,8 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 		return vciService
 	}
 
-	private static var credentialOfferCache: [String: CredentialOffer] {
-		get { OpenId4VciService.credentialOfferCache }
-		set { OpenId4VciService.credentialOfferCache = newValue }
-	}
-
 	private func resolveCredentialOffer(offerUri: String, policy: IssuerMetadataPolicy) async throws -> CredentialOffer {
-		if let offer = Self.credentialOfferCache[offerUri] { return offer }
+		if let offer = OpenId4VciService.credentialOffer(for: offerUri) { return offer }
 		let fetcher = Fetcher<CredentialOfferRequestObject>(session: networkingVci)
 		let metadataResolver = OpenId4VciService.makeMetadataResolver(networkingVci)
 		let oidcFetcher = Fetcher<OIDCProviderMetadata>(session: networkingVci)
@@ -438,7 +470,7 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 		let result = await resolver.resolve(source: try CredentialOfferRequest(urlString: offerUri), policy: policy)
 		switch result {
 		case .success(let offer):
-			Self.credentialOfferCache[offerUri] = offer
+			OpenId4VciService.cacheCredentialOffer(offer, for: offerUri)
 			return offer
 		case .failure(let error):
 			let recoverySource = try CredentialOfferRequest(urlString: offerUri)
@@ -475,14 +507,23 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 	///   - txCodeValue: Transaction code given to user (if available)
 	///   - promptMessage: prompt message for biometric authentication (optional)
 	///  - configuration: Optional OpenId4VciConfiguration to override the default one for this issuance
+	///  - additionalAuthorizationParameters: custom OAuth/OpenID authorization request parameters to be included in the Authorization Request or Pushed Authorization Request (PAR) (optional)
 	/// - Returns: An ``IssuerResponse`` with the issued documents (saved in storage), the decoded issuer registration policy and any WRP registration certificate warnings.
-	public func issueDocumentsByOfferUrl(offerUri: String, docTypes: [OfferedDocModel], txCodeValue: String? = nil, promptMessage: String? = nil, configuration: OpenId4VciConfiguration? = nil) async throws -> IssuerResponse {
+	public func issueDocumentsByOfferUrl(offerUri: String, docTypes: [OfferedDocModel], txCodeValue: String? = nil, promptMessage: String? = nil, configuration: OpenId4VciConfiguration? = nil, additionalAuthorizationParameters: [String: String]? = nil) async throws -> IssuerResponse {
 		let issuerMetadataPolicy = configuration?.issuerMetadataPolicy ?? trustConfig.issuerMetadataPolicy
 		let offer = try await resolveCredentialOffer(offerUri: offerUri, policy: issuerMetadataPolicy)
 		let urlString = offer.credentialIssuerIdentifier.url.absoluteString
 		let vciService = try await resolveVCIService(issuerName: urlString)
 		if let configuration {	await vciService.setConfiguration(configuration) }
-		let documents = try await vciService.issueDocumentsByOfferUrl(offerUri: offerUri, docTypes: docTypes, authorized: nil, documentId: nil, txCodeValue: txCodeValue, promptMessage: promptMessage)
+		let documents = try await vciService.issueDocumentsByOfferUrl(
+			offerUri: offerUri,
+			docTypes: docTypes,
+			authorized: nil,
+			documentId: nil,
+			txCodeValue: txCodeValue,
+			promptMessage: promptMessage,
+			additionalAuthorizationParameters: additionalAuthorizationParameters
+		)
 		let issuerResponse = IssuerResponse(documents: documents.documents, failures: documents.failures, wrpIssuerWarnings: await vciService.wrpIssuerWarnings, wrpIssuerPolicy: await vciService.wrpIssuerPolicy)
 		return issuerResponse
 	}
@@ -627,7 +668,7 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 		do {
 			try await transactionLogger.log(transaction: transactionLog)
 		} catch {
-			logger.error("Failed to log deletion transaction: \(error)")
+			logger.error("Failed to log deletion transaction", metadata: ["error": "\(String(describing: error), sensitivity: .sensitive)"])
 		}
 	}
 

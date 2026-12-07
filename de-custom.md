@@ -47,6 +47,17 @@ When key attestation is supported, the fork returns an `.attestation(...)` bindi
 
 The Wallet App expects attestation-based proof handling for supported issuers, rather than the default upstream JWT binding-key behavior.
 
+### Small hooks in upstream files
+
+- `EudiWallet.additionalLogHandler`: an extra log handler added next to upstream's handlers when logging is bootstrapped. The Wallet App uses it to keep recent logs.
+- `ASWebAuthenticationSessionFlowHandler.makeDefaultSession`: the default session factory accepts `https` redirect URIs (universal-link callbacks, iOS 17.4+) as well as custom schemes.
+- `OpenId4VciService.refreshAuthorization` is internal instead of private, and `OpenId4VciService.anyCachedCredentialOffer()` is added, both for the compatibility refresh and resume flows.
+- `EudiWallet.getCredentialsWithRefreshToken(...)` keeps each replaced document's `AuthorizationLifetime` (`lifetimeSource: .inherited`), like upstream's reissuance with refreshed tokens, and `EudiWallet.credentialSignedDate(docId:)` reads an mdoc's `validityInfo.signed`. The Wallet App shows both on the credential details.
+
+**Why we need this:**
+
+The Wallet App collects recent logs, uses https redirect URIs for issuance, refreshes or resumes issuance through the compatibility layer, and shows credential dates that don't reset on refresh.
+
 ## Summary
 
 The fork does not broadly change the wallet-kit architecture.  

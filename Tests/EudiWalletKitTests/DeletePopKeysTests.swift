@@ -69,7 +69,7 @@ struct DeletePopKeysTests {
 			authFlowRedirectionURI: URL(string: "eudi-openid4ci://authorize")!
 		)
 		#if canImport(EudiEtsi1196x2)
-		let trustConfig = TrustConfiguration(trustSource: .etsi(.eudiRef))
+		let trustConfig = TrustConfiguration(trustSource: .etsi(.eudiRef(loteSignerTrustAnchors: [])))
 		#else
 		let trustConfig = TrustConfiguration(rootIaca: [])
 		#endif

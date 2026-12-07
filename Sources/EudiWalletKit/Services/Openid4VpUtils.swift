@@ -18,6 +18,7 @@ import Foundation
 import SwiftCBOR
 import CryptoKit
 import Logging
+import SensitivityAttribute
 import OrderedCollections
 import MdocDataModel18013
 import MdocSecurity18013
@@ -71,7 +72,10 @@ class OpenId4VpUtils {
 		for credQuery in dcql.credentials {
 			let formatRequested: DocDataFormat = credQuery.dataFormat
 			for docType in credQuery.docTypesOrVcts {
-				if !idsToDocTypes.values.contains(docType) {logger?.warning("Document type \(docType) not in supported document types \(idsToDocTypes.values)")}
+				if !idsToDocTypes.values.contains(docType) {logger?.warning("Requested document type is unsupported", metadata: [
+					"document.type": "\(String(describing: docType), sensitivity: .public)",
+					"supported.types": "\(String(describing: idsToDocTypes.values), sensitivity: .sensitive)"
+				])}
 				inputDescriptorMap[docType] = credQuery.id.value; formatsRequested[docType] = formatRequested
 				if let zkSpecs = credQuery.zkSpecs {
 					if zkSpecsRequested == nil { zkSpecsRequested = [:] }
@@ -217,7 +221,7 @@ class OpenId4VpUtils {
 		let allPaths = Array(allPathsDict.keys)
 		print(allPaths.map { p in p.value.map { $0.description } })
 		let query = Set(requestItems.map(\.claimPath)) 
-		logger.info("Dcql query paths: \(query.map { $0.value.map(\.description) })")
+		logger.info("Parsed DCQL query paths", metadata: ["query.paths": "\(String(describing: query.map { $0.value.map(\.description) }), sensitivity: .public)"])
 		let presentedSdJwt = try sdJwt.present(query: query)
 		guard let presentedSdJwt else { return nil }
 		let digestCreator = DigestCreator(hashingAlgorithm: hashingAlg)
@@ -377,7 +381,11 @@ extension OpenId4VpUtils {
 					//if !isMultiple { break } // for non-multiple queries, stop at first match
 				} catch {
 					lastError = error
-					logger.warning("Credential \(credId) does not satisfy query \(credQuery.id.value): \(error.localizedDescription)")
+					logger.warning("Credential does not satisfy query", metadata: [
+						"credential.id": "\(String(describing: credId), sensitivity: .sensitive)",
+						"query.id": "\(String(describing: credQuery.id.value), sensitivity: .public)",
+						"error": "\(error.localizedDescription, sensitivity: .sensitive)"
+					])
 					// continue trying other credentials that match the docType
 				}
 			}
@@ -487,7 +495,7 @@ extension OpenId4VpUtils {
 		}
 		if resultDict.isEmpty {
 			let notFoundCred = dcql.credentials.first { c in credentialQueryResults[c.id]?.isEmpty != false }
-			if let notFoundCred {logger.warning("No credential found matching docType/vct: \(notFoundCred.docTypesOrVcts.joined(separator: ", ")) with format: \(notFoundCred.format)")}
+			if let notFoundCred {logger.warning("No matching credential found for format \(notFoundCred.format)", metadata: ["credential.types": "\(notFoundCred.docTypesOrVcts.joined(separator: ", "), sensitivity: .public)"])}
 			throw lastError ?? WalletError(description: "DCQL query could not be satisfied", code: .dcqlQueryNotSatisfied)
 		}
 		return resultDict
@@ -495,11 +503,10 @@ extension OpenId4VpUtils {
 	
 	/// Validates that the request DCQL does not exceed the scope declared in the policy DCQL.
 	/// Issues warnings for any extra claims requested beyond what the policy permits.
-	/// - Parameters:
-	///   - dcql: The DCQL from the authorization request
-	///   - policyDcql: The DCQL declared in the WRPRC (permitted scope)
-	/// - Returns: Warnings for each extra claim path found in the request but not in the policy
-	static func validateDcqlPolicy(credentialSetOptions: CredentialSelectionSetOptions, policy: WrpRegistrationPolicy, wrpVpWarnings: inout [String: [PresentationPolicyViolation]]) {
+	static func validateDcqlPolicy(
+		credentialSetOptions: CredentialSelectionSetOptions, policy: WrpRegistrationPolicy,
+		sdJwtDocuments: [Document.ID: String] = [:], wrpVpWarnings: inout [String: [PresentationPolicyViolation]]
+	) {
 		for (key, selectionSet) in credentialSetOptions {
 			var violations = [PresentationPolicyViolation]()
 			for selection in selectionSet {
@@ -525,17 +532,33 @@ extension OpenId4VpUtils {
 				let policyPaths: Set<ClaimPath> = Set(pclaims.map { policyClaim -> ClaimPath in
 					policyClaim.path.openID4VPClaimPath
 				})
-				let extraClaims = requestClaims.filter { requestClaim in
-					let claimPath = requestClaim.path
-					return !policyPaths.contains(where: { policyPath in policyPath.contains2(claimPath) })
+				let isCovered: (ClaimPath) -> Bool = { path in policyPaths.contains { $0.contains2(path) } }
+				var extraPaths = requestClaims.map(\.path).filter { !isCovered($0) }
+				if !extraPaths.isEmpty, let document = sdJwtDocuments[selection.credentialId],
+				   let projectedPaths = projectedSdJwtPaths(document, requestClaims: requestClaims) {
+					// A parent may only provide the structure for registered descendants.
+					// Check what it actually reveals, including children embedded in its disclosure.
+					extraPaths.removeAll { requested in
+						let exposed = projectedPaths.filter { requested.contains2($0.key) }
+						guard exposed.keys.contains(where: { $0.value.count == requested.value.count }) else { return false }
+						return exposed.allSatisfy { path, isContainer in
+							isCovered(path) || (isContainer && policyPaths.contains { path.contains2($0) })
+						}
+					}
 				}
-				if !extraClaims.isEmpty {
-					let extraPaths = extraClaims.map(\.path)
+				if !extraPaths.isEmpty {
 					violations.append(PresentationPolicyViolation(reason: .overAskedClaims(docType: selection.docType, claims: extraPaths), message: "Credential '\(selection.docType)' requests claims beyond policy scope. Extra fields: [\(extraPaths.map { $0.value.map(\.description).joined(separator: "/") }.joined(separator: ", "))]"))
 				}
 			}
 			if !violations.isEmpty { wrpVpWarnings[key] = violations }
 		}
+	}
+
+	private static func projectedSdJwtPaths(_ document: String, requestClaims: [ClaimsQuery]) -> [ClaimPath: Bool]? {
+		let query = Set(requestClaims.compactMap { parseClaim($0, .sdjwt)?.1.claimPath })
+		guard let token = try? CompactParser().getSignedSdJwt(serialisedString: document),
+			  let presented = try? token.present(query: query) else { return nil }
+		return SdJwtUtils.presentedClaimPaths(presented)
 	}
 
 	/// Resolves claims for a specific credential query and credential

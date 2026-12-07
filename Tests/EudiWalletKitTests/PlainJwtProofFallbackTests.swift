@@ -58,7 +58,7 @@ struct PlainJwtProofFallbackTests {
         SecureAreaRegistry.shared.register(secureArea: KeyAttestationTestSecureArea.shared)
         let storageService = TestDataStorageService()
         #if canImport(EudiEtsi1196x2)
-        let trust = TrustConfiguration(trustSource: .etsi(.eudiRef))
+        let trust = TrustConfiguration(trustSource: ReferenceTrustTestFixtures.trustSource)
         #else
         let trust = TrustConfiguration(rootIaca: [])
         #endif
@@ -241,9 +241,9 @@ struct PlainJwtProofFallbackTests {
 
 private extension OpenId4VciService {
     func preparePlainJwtFallbackTest(_ configuration: CredentialConfiguration, preferredCurve: CoseEcCurve) async throws -> [BindingKey] {
-        issueReq = try beginIssueDocument(id: UUID().uuidString,
+        var issueReq = try beginIssueDocument(id: UUID().uuidString,
             credentialOptions: configuration.defaultCredentialOptions,
             keyOptions: KeyOptions(curve: preferredCurve, secureAreaName: KeyAttestationTestSecureArea.name))
-        return try await initSecurityKeys(configuration, clientId: "test-client").0
+        return try await initSecurityKeys(configuration, clientId: "test-client", issueReq: &issueReq).0
     }
 }

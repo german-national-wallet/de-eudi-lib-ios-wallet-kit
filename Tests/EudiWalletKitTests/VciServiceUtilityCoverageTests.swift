@@ -13,7 +13,7 @@ extension MetadataCacheTests.VciServiceUtilityCoverageTests {
         let storageService = TestDataStorageService()
         let trustConfig: TrustConfiguration
         #if canImport(EudiEtsi1196x2)
-        trustConfig = TrustConfiguration(trustSource: .etsi(.eudiRef), defaultPolicy: .warning, wrprcVciTrustPolicy: .warning)
+        trustConfig = TrustConfiguration(trustSource: ReferenceTrustTestFixtures.trustSource, defaultPolicy: .warning, wrprcVciTrustPolicy: .warning)
         #else
         trustConfig = TrustConfiguration(rootIaca: [], defaultPolicy: .warning, wrprcVciTrustPolicy: .warning)
         #endif
@@ -110,7 +110,7 @@ extension MetadataCacheTests.VciServiceUtilityCoverageTests {
         let offer = try credentialOffer(metadata: metadata)
         let options = CredentialOptions(credentialPolicy: .oneTimeUse, batchSize: 2)
 
-        try await service.prepareIssuing(
+        let request = try await service.prepareIssuing(
             id: "coverage-issue-request",
             docTypeIdentifier: .identifier("pid-mso-mdoc"),
             displayName: "PID",
@@ -121,7 +121,7 @@ extension MetadataCacheTests.VciServiceUtilityCoverageTests {
             offer: offer
         )
 
-        #expect(await service.keyBatchSize == 2)
+        #expect(request.credentialOptions.batchSize == 2)
     }
 
     @Test("Requires the transaction code before authorizing a pre-authorized offer")
@@ -137,12 +137,38 @@ extension MetadataCacheTests.VciServiceUtilityCoverageTests {
                 docTypeModels: resolved.docModels,
                 txCodeValue: nil,
                 authorized: nil,
-                forceRefreshToken: false
+                forceRefreshToken: false,
+				additionalAuthorizationParameters: [:]
             )
             Issue.record("Offers with a transaction-code requirement should not authorize without one")
         } catch let error as WalletError {
             #expect(error.code == .authorizationFailed)
         }
+    }
+
+    @Test("Records whether an offer was authorized with the stored authorization or needs a new one")
+    func recordsUseOfStoredAuthorization() async throws {
+        let (service, metadata) = try loadService()
+        let offerUri = "coverage-stored-authorization-\(UUID().uuidString)"
+        let resolved = try await service.resolveOfferDocTypes(offerUri: offerUri, offer: try credentialOffer(metadata: metadata))
+        let stored = AuthorizedRequest(
+            accessToken: try IssuanceAccessToken(accessToken: "access", tokenType: .bearer, expiresIn: 3600),
+            refreshToken: try IssuanceRefreshToken(refreshToken: "refresh"),
+            credentialIdentifiers: nil,
+            timeStamp: Date().timeIntervalSinceReferenceDate,
+            dPopNonce: nil,
+            grantType: nil
+        )
+
+        _ = try await service.authorizeOffer(offerUri: offerUri, docTypeModels: resolved.docModels, txCodeValue: nil,
+            authorized: stored, forceRefreshToken: false, additionalAuthorizationParameters: [:])
+        #expect(await service.usedStoredAuthorization)
+
+        await #expect(throws: WalletError.self) {
+            _ = try await service.authorizeOffer(offerUri: offerUri, docTypeModels: resolved.docModels, txCodeValue: nil,
+                authorized: nil, forceRefreshToken: false, backgroundOnly: true, additionalAuthorizationParameters: [:])
+        }
+        #expect(await service.usedStoredAuthorization == false)
     }
 
     @Test("Rejects uncached authorization requests and invalid transaction-id counts")
@@ -154,7 +180,8 @@ extension MetadataCacheTests.VciServiceUtilityCoverageTests {
                 docTypeModels: [],
                 txCodeValue: nil,
                 authorized: nil,
-                forceRefreshToken: false
+				forceRefreshToken: false,
+				additionalAuthorizationParameters: [:]
             )
             Issue.record("Authorization must require a resolved offer")
         } catch let error as WalletError {

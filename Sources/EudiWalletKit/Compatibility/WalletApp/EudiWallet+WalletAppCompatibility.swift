@@ -46,6 +46,17 @@ extension EudiWallet {
 		return AuthorizedRequestParams(from: authorizedData.toAuthorizedRequest())
 	}
 
+	public func credentialSignedDate(docId: WalletStorage.Document.ID) async -> Date? {
+		guard
+			let document = try? await storage.storageService.loadDocument(id: docId, status: .issued),
+			document.docDataFormat == .cbor,
+			let issuerSigned = try? IssuerSigned(data: [UInt8](document.data))
+		else {
+			return nil
+		}
+		return issuerSigned.issuerAuth.mso.validityInfo.signed.convertToLocalDate()
+	}
+
 	@MainActor
 	@discardableResult public func getCredentialsWithRefreshToken(issuerName: String, docTypeIdentifiers: [DocTypeIdentifier], authorizedRequestParams: AuthorizedRequestParams, issuerDPopConstructorParam: IssuerDPoPConstructorParam, docIds: [String], credentialOptions: CredentialOptions? = nil, keyOptions: KeyOptions? = nil, promptMessage: String? = nil, forceRefreshToken: Bool = false) async throws -> (documents: [WalletStorage.Document], authorizedRequestParams: AuthorizedRequestParams) {
 		guard let vciService = OpenId4VCIServiceRegistry.shared.get(name: issuerName) else {
