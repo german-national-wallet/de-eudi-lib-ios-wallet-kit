@@ -46,7 +46,7 @@ extension ASWebAuthenticationSession: WebAuthenticationSession {}
 /// Default ``AuthorizationFlowHandler`` that presents the authorization URL in an `ASWebAuthenticationSession`.
 @MainActor
 final class ASWebAuthenticationSessionFlowHandler: AuthorizationFlowHandler {
-	typealias SessionFactory = @MainActor (URL, String, PresentationContext, @escaping @Sendable (URL?, Error?) -> Void) -> any WebAuthenticationSession
+	typealias SessionFactory = @MainActor (URL, URL, PresentationContext, @escaping @Sendable (URL?, Error?) -> Void) throws -> any WebAuthenticationSession
 
 	private struct ActiveAuthorization {
 		let id: UUID
@@ -59,8 +59,12 @@ final class ASWebAuthenticationSessionFlowHandler: AuthorizationFlowHandler {
 	private static let presentationContext = PresentationContext()
 	private let makeSession: SessionFactory
 
-	nonisolated init(makeSession: @escaping SessionFactory = { url, scheme, context, completion in
-		let session = ASWebAuthenticationSession(url: url, callbackURLScheme: scheme, completionHandler: completion)
+	nonisolated init(makeSession: @escaping SessionFactory = { url, redirectURI, context, completion in
+		let session = try ASWebAuthenticationSessionFlowHandler.makeDefaultSession(
+			authorizationURL: url,
+			redirectURI: redirectURI,
+			completionHandler: completion
+		)
 		session.presentationContextProvider = context
 		return session
 	}) {
@@ -69,7 +73,7 @@ final class ASWebAuthenticationSessionFlowHandler: AuthorizationFlowHandler {
 
 	public func authorize(authorizationURL: URL, redirectURI: URL) async throws -> URL {
 		try Task.checkCancellation()
-		guard let callbackScheme = redirectURI.scheme else {
+		guard redirectURI.scheme != nil else {
 			throw WalletError(description: "Authorization redirect URI does not include a scheme", code: .authorizationFailed)
 		}
 		#if os(iOS)
@@ -85,20 +89,26 @@ final class ASWebAuthenticationSessionFlowHandler: AuthorizationFlowHandler {
 				if let active = Self.activeAuthorization {
 					Self.cancelAuthorization(id: active.id)
 				}
-				let session = makeSession(authorizationURL, callbackScheme, Self.presentationContext) { url, error in
-					Task { @MainActor in
-						guard let authorization = Self.takeAuthorization(id: id) else { return }
-						if let error {
-							authorization.continuation.resume(throwing: WalletError.authRequestFailed(error: error))
-						} else if let url {
-							authorization.continuation.resume(returning: url)
-						} else {
-							authorization.continuation.resume(throwing: WalletError(
-								description: "Authorization response does not include a url",
-								code: .authorizationFailed
-							))
+				let session: any WebAuthenticationSession
+				do {
+					session = try makeSession(authorizationURL, redirectURI, Self.presentationContext) { url, error in
+						Task { @MainActor in
+							guard let authorization = Self.takeAuthorization(id: id) else { return }
+							if let error {
+								authorization.continuation.resume(throwing: WalletError.authRequestFailed(error: error))
+							} else if let url {
+								authorization.continuation.resume(returning: url)
+							} else {
+								authorization.continuation.resume(throwing: WalletError(
+									description: "Authorization response does not include a url",
+									code: .authorizationFailed
+								))
+							}
 						}
 					}
+				} catch {
+					continuation.resume(throwing: error)
+					return
 				}
 				Self.activeAuthorization = ActiveAuthorization(id: id, session: session, continuation: continuation)
 				if !session.start() {
@@ -125,6 +135,31 @@ final class ASWebAuthenticationSessionFlowHandler: AuthorizationFlowHandler {
 		guard let authorization = activeAuthorization, authorization.id == id else { return nil }
 		activeAuthorization = nil
 		return authorization
+	}
+
+	static func makeDefaultSession(
+		authorizationURL: URL,
+		redirectURI: URL,
+		completionHandler: @escaping ASWebAuthenticationSession.CompletionHandler
+	) throws -> ASWebAuthenticationSession {
+		guard redirectURI.scheme?.lowercased() == "https" else {
+			return ASWebAuthenticationSession(
+				url: authorizationURL,
+				callbackURLScheme: redirectURI.scheme!,
+				completionHandler: completionHandler
+			)
+		}
+		guard let host = redirectURI.host(), !host.isEmpty else {
+			throw WalletError(description: "HTTPS redirect URI does not include a host", code: .authorizationFailed)
+		}
+		guard #available(iOS 17.4, macOS 14.4, watchOS 10.4, *) else {
+			throw WalletError(description: "HTTPS redirect URI requires iOS 17.4 or later", code: .authorizationFailed)
+		}
+		return ASWebAuthenticationSession(
+			url: authorizationURL,
+			callback: .https(host: host, path: redirectURI.path()),
+			completionHandler: completionHandler
+		)
 	}
 
 	final class PresentationContext: NSObject, ASWebAuthenticationPresentationContextProviding {
