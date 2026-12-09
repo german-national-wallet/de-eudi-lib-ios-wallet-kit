@@ -180,7 +180,9 @@ extension OpenId4VciService {
 						deleteId: nil,
 						issuerName: issuerName,
 						issuerIdentifier: issuerIdentifier,
-						issuerLogoUrl: issuerLogoUrl
+						issuerLogoUrl: issuerLogoUrl,
+						authorizationServer: offer.authorizationServerMetadata.issuerURL,
+						dpopKeySource: .credentialSecureArea
 					)
 				}
 			}
@@ -211,7 +213,16 @@ extension OpenId4VciService {
 		)
 
 		let (credentialIssuerIdentifier, metadata) = try await resolveIssuerMetadata()
-		guard let authorizationServer = metadata.authorizationServers?.first else {
+		var inheritedLifetimes = [AuthorizationLifetime?]()
+		var storedAuthorizationServer: URL?
+		var storedDPoPKeySource: DPoPKeySource?
+		for docId in docIds {
+			let docMetadata = try? await storageService.loadDocumentMetadata(id: docId, status: .issued)
+			inheritedLifetimes.append(docMetadata?.storedAuthorizationLifetime)
+			storedAuthorizationServer = storedAuthorizationServer ?? docMetadata?.storedAuthorizationServer
+			storedDPoPKeySource = storedDPoPKeySource ?? docMetadata?.storedDPoPKeySource
+		}
+		guard let authorizationServer = Self.refreshAuthorizationServer(stored: storedAuthorizationServer, advertised: metadata.authorizationServers) else {
 			throw WalletError(description: "Invalid issuer metadata", code: .issuerMetadataResolutionFailed)
 		}
 		let authServerMetadata = await AuthorizationServerMetadataResolver(
@@ -240,7 +251,9 @@ extension OpenId4VciService {
 			grants: nil,
 			authorizationServerMetadata: authorizationServerMetadata
 		)
-		let issuer = try await getIssuerForWalletAppCompatibility(offer: offer, dpopKeyOptions: keyOptions.map { KeyOptions(curve: $0.curve, secureAreaName: $0.secureAreaName) })
+		let dpopKeyOptions = keyOptions.map { KeyOptions(curve: $0.curve, secureAreaName: $0.secureAreaName) }
+		let dpopKeySource = await refreshDPoPKeySource(stored: storedDPoPKeySource, dpopKeyOptions: dpopKeyOptions, credentialIssuerId: credentialIssuerIdentifier.url.absoluteString)
+		let issuer = try await getIssuerForWalletAppCompatibility(offer: offer, dpopKeyOptions: dpopKeyOptions, dpopKeySource: dpopKeySource)
 
 		// Refresh the access token ONCE for the whole batch. The refresh_token grant keeps the original
 		// authorization scope, so the re-minted token can request every configuration in the offer.
@@ -253,78 +266,60 @@ extension OpenId4VciService {
 			throw RefreshAuthorizationError.reauthorizationRequired(statusCode: code, description: "\(error)")
 		}
 
-		var inheritedLifetimes = [AuthorizationLifetime?]()
-		for docId in docIds {
-			let metadata = try? await storageService.loadDocumentMetadata(id: docId, status: .issued)
-			inheritedLifetimes.append(metadata?.storedAuthorizationLifetime)
-		}
-
-		let uiCulture = self.uiCulture
-		let config = self.config
-		let networking = self.networking
-		let storage = self.storage
-		let storageService = self.storageService
-		let trustConfig = self.trustConfig
-		// Reuse this service's authentication context in the per-document services below, so a
-		// batch issuance prompts the user for authentication once rather than once per document.
-		let localAuthenticationContext = self.localAuthenticationContext
-
-		// Loop only the credential API call per identifier, under the single refreshed authorization.
-		let documents = try await withThrowingTaskGroup(of: WalletStorage.Document.self) { group in
-			for (index, docTypeIdentifier) in docTypeIdentifiers.enumerated() {
-				let configuration = credentialConfigurations[index]
-				let deleteId = docIds[index]
-				let inheritedLifetime = inheritedLifetimes[index]
-				group.addTask {
-					let service = try OpenId4VciService(
-						uiCulture: uiCulture,
-						config: config,
-						networking: networking,
-						storage: storage,
-						storageService: storageService,
-						trustConfig: trustConfig,
-						localAuthenticationContext: localAuthenticationContext
-					)
-					let usedCredentialOptions = try await service.validateCredentialOptions(
-						docTypeIdentifier: docTypeIdentifier,
-						credentialOptions: credentialOptions,
-						offer: offer
-					)
-					var issueReq = try await service.prepareIssuing(
-						id: UUID().uuidString,
-						docTypeIdentifier: docTypeIdentifier,
-						displayName: nil,
-						credentialOptions: usedCredentialOptions,
-						keyOptions: keyOptions,
-						disablePrompt: index > 0,
-						promptMessage: promptMessage
-					)
-					issueReq.keyOptions?.additionalOptions = Data(configuration.configurationIdentifier.value.utf8)
-					let (bindingKeys, publicKeys) = try await service.initSecurityKeys(configuration, clientId: issuer.config.client.id, issueReq: &issueReq)
-					let outcome = try await service.issueDocumentByOfferUrl(
-						issuer: issuer,
-						offer: offer,
-						authorizedOutcome: .authorized(refreshed),
-						configuration: configuration,
-						bindingKeys: bindingKeys,
-						publicKeys: publicKeys,
-						promptMessage: promptMessage
-					)
-					return try await service.finalizeIssuing(
-						issueOutcome: outcome,
-						docType: docTypeIdentifier.docType,
-						format: configuration.format,
-						issueReq: issueReq,
-						deleteId: deleteId,
-						lifetimeSource: .inherited(inheritedLifetime)
-					)
-				}
+		// One request at a time: the requests share the DPoP key, and an issuer that keeps only its
+		// latest DPoP nonce rejects a retry that carries the nonce a parallel request has replaced.
+		var documents = [WalletStorage.Document]()
+		var current = refreshed
+		for (index, docTypeIdentifier) in docTypeIdentifiers.enumerated() {
+			let configuration = credentialConfigurations[index]
+			// Reuse this service's authentication context, so the user authenticates once for the batch.
+			let service = try OpenId4VciService(
+				uiCulture: uiCulture,
+				config: config,
+				networking: networking,
+				storage: storage,
+				storageService: storageService,
+				trustConfig: trustConfig,
+				localAuthenticationContext: localAuthenticationContext
+			)
+			let usedCredentialOptions = try await service.validateCredentialOptions(
+				docTypeIdentifier: docTypeIdentifier,
+				credentialOptions: credentialOptions,
+				offer: offer
+			)
+			var issueReq = try await service.prepareIssuing(
+				id: UUID().uuidString,
+				docTypeIdentifier: docTypeIdentifier,
+				displayName: nil,
+				credentialOptions: usedCredentialOptions,
+				keyOptions: keyOptions,
+				disablePrompt: index > 0,
+				promptMessage: promptMessage
+			)
+			issueReq.keyOptions?.additionalOptions = Data(configuration.configurationIdentifier.value.utf8)
+			let (bindingKeys, publicKeys) = try await service.initSecurityKeys(configuration, clientId: issuer.config.client.id, issueReq: &issueReq)
+			let outcome = try await service.issueDocumentByOfferUrl(
+				issuer: issuer,
+				offer: offer,
+				authorizedOutcome: .authorized(current),
+				configuration: configuration,
+				bindingKeys: bindingKeys,
+				publicKeys: publicKeys,
+				promptMessage: promptMessage
+			)
+			if case .issued(_, _, let authorized, _) = outcome {
+				current = authorized
 			}
-			var documents = [WalletStorage.Document]()
-			for try await document in group {
-				documents.append(document)
-			}
-			return documents
+			documents.append(try await service.finalizeIssuing(
+				issueOutcome: outcome,
+				docType: docTypeIdentifier.docType,
+				format: configuration.format,
+				issueReq: issueReq,
+				deleteId: docIds[index],
+				lifetimeSource: .inherited(inheritedLifetimes[index]),
+				authorizationServer: authorizationServerMetadata.issuerURL,
+				dpopKeySource: dpopKeySource
+			))
 		}
 		logger.info("Refresh token: re-issued \(documents.count) credential(s) under one refreshed authorization (replaced docIds \(docIds)).")
 		return (documents, refreshed)
@@ -348,34 +343,70 @@ extension OpenId4VciService {
 	/// key's stored options are reused so the key the refresh token is bound to is kept.
 	static func dpopKeyOptions(_ base: KeyOptions?, keyId: String, authorizationServerNonce: String?) async -> KeyOptions? {
 		guard var keyOptions = base else { return nil }
-		if authorizationServerNonce == nil,
-		   let stored = try? await SecureAreaRegistry.shared.get(name: keyOptions.secureAreaName).getKeyBatchInfo(id: keyId).keyOptions {
+		if authorizationServerNonce == nil, let stored = await storedDpopKeyOptions(base, keyId: keyId) {
 			return stored
 		}
 		keyOptions.additionalOptions = try? JSONEncoder().encode(DPoPKeyCreationOptions(authorizationServerNonce: authorizationServerNonce))
 		return keyOptions
 	}
 
-	private func getIssuerForWalletAppCompatibility(offer: CredentialOffer, useDpop: Bool? = nil, dpopKeyOptions: KeyOptions? = nil, dpopNonce: String? = nil) async throws -> Issuer {
+	static func storedDpopKeyOptions(_ base: KeyOptions?, keyId: String) async -> KeyOptions? {
+		guard let base else { return nil }
+		return try? await SecureAreaRegistry.shared.get(name: base.secureAreaName).getKeyBatchInfo(id: keyId).keyOptions
+	}
+
+	/// The authorization server that issued the refresh token, when the issuer still advertises it;
+	/// otherwise the issuer's first one. Documents issued before the server was stored have none.
+	static func refreshAuthorizationServer(stored: URL?, advertised: [URL]?) -> URL? {
+		guard let advertised, !advertised.isEmpty else { return nil }
+		func normalized(_ url: URL) -> String {
+			var string = url.absoluteString
+			while string.hasSuffix("/") { string.removeLast() }
+			return string
+		}
+		if let stored, let match = advertised.first(where: { normalized($0) == normalized(stored) }) {
+			return match
+		}
+		return advertised.first
+	}
+
+	/// Documents issued before the key source was stored fall back to whether a key exists in the
+	/// credential's secure area, which a key left there by an earlier failed refresh can mislead.
+	private func refreshDPoPKeySource(stored: DPoPKeySource?, dpopKeyOptions: KeyOptions?, credentialIssuerId: String) async -> DPoPKeySource {
+		if let stored { return stored }
+		let keyId = OpenId4VciConfiguration.generatePopKeyId(popUsage: .dpop, credentialIssuerId: credentialIssuerId)
+		return await Self.storedDpopKeyOptions(dpopKeyOptions ?? config.dpopKeyOptions, keyId: keyId) == nil ? .configuration : .credentialSecureArea
+	}
+
+	private func getIssuerForWalletAppCompatibility(offer: CredentialOffer, useDpop: Bool? = nil, dpopKeyOptions: KeyOptions? = nil, dpopNonce: String? = nil, dpopKeySource: DPoPKeySource = .credentialSecureArea) async throws -> Issuer {
 		var dpopConstructor: DPoPConstructorType? = nil
 		if useDpop ?? config.requireDpop {
+			let credentialIssuerId = offer.credentialIssuerIdentifier.url.absoluteString
 			// Scoped to the credential issuer, matching upstream's `getIssuer`. A DPoP-bound
 			// refresh token must be presented with the key it was issued against, and the
 			// issuer id is the only identifier that survives a refresh: the refresh path mints
 			// a fresh `issueReq.id` and re-saves the document under it, so anything derived
 			// from the document id changes underneath the token.
-			let privateKeyId = OpenId4VciConfiguration.generatePopKeyId(
-				popUsage: .dpop,
-				credentialIssuerId: offer.credentialIssuerIdentifier.url.absoluteString
-			)
-			let popConstructor = try await config.makePoPConstructor(
-				popUsage: .dpop,
-				privateKeyId: privateKeyId,
-				algorithms: offer.authorizationServerMetadata.dpopSigningAlgValuesSupported,
-				keyOptions: await Self.dpopKeyOptions(dpopKeyOptions ?? config.dpopKeyOptions, keyId: privateKeyId, authorizationServerNonce: dpopNonce),
-				context: localAuthenticationContext
-			)
-			dpopConstructor = await attachKeyAttestation(to: popConstructor)
+			let privateKeyId = OpenId4VciConfiguration.generatePopKeyId(popUsage: .dpop, credentialIssuerId: credentialIssuerId)
+			if dpopKeySource == .configuration {
+				let key = config.dpopKey(credentialIssuerId: credentialIssuerId, clientAttestationAlgorithms: offer.authorizationServerMetadata.clientAttestationPopSigningAlgValuesSupported)
+				dpopConstructor = try await config.makePoPConstructor(
+					popUsage: .dpop,
+					privateKeyId: key.id,
+					algorithms: offer.authorizationServerMetadata.dpopSigningAlgValuesSupported,
+					keyOptions: key.keyOptions,
+					context: localAuthenticationContext
+				)
+			} else {
+				let popConstructor = try await config.makePoPConstructor(
+					popUsage: .dpop,
+					privateKeyId: privateKeyId,
+					algorithms: offer.authorizationServerMetadata.dpopSigningAlgValuesSupported,
+					keyOptions: await Self.dpopKeyOptions(dpopKeyOptions ?? config.dpopKeyOptions, keyId: privateKeyId, authorizationServerNonce: dpopNonce),
+					context: localAuthenticationContext
+				)
+				dpopConstructor = await attachKeyAttestation(to: popConstructor)
+			}
 		}
 		let vciConfig = try await config.toOpenId4VCIConfig(
 			credentialIssuerId: offer.credentialIssuerIdentifier.url.absoluteString,

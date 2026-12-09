@@ -795,7 +795,7 @@ public actor OpenId4VciService {
 						var issueReq = prepared.request
 						let (bindingKeys, publicKeys) = try await prepared.service.initSecurityKeys(credentialInfos[i], clientId: clientId, issueReq: &issueReq)
 						let docData = try await prepared.service.issueDocumentByOfferUrl(issuer: issuer, offer: offer, authorizedOutcome: auth, configuration: credentialInfos[i], bindingKeys: bindingKeys, publicKeys: publicKeys, promptMessage: promptMessage)
-						return try await self.finalizeIssuing(issueOutcome: docData, docType: docTypes[i].docTypeOrVct, format: credentialInfos[i].format, issueReq: issueReq, deleteId: documentId, issuer: issuer, issuerName: issuerName, issuerIdentifier: issuerIdentifier, issuerLogoUrl: issuerLogoUrl, transactionId: transactionId, lifetimeSource: lifetimeSource)
+						return try await self.finalizeIssuing(issueOutcome: docData, docType: docTypes[i].docTypeOrVct, format: credentialInfos[i].format, issueReq: issueReq, deleteId: documentId, issuer: issuer, issuerName: issuerName, issuerIdentifier: issuerIdentifier, issuerLogoUrl: issuerLogoUrl, transactionId: transactionId, lifetimeSource: lifetimeSource, dpopKeySource: .configuration)
 					} catch {
 						await self.logIssuanceFailure(ids: [transactionId], error: error)
 						throw error
@@ -1110,7 +1110,7 @@ public actor OpenId4VciService {
 			let (outcome, issuer) = try await pollDeferredIssuance(model: model, docMetadata: docMetadata)
 			let lifetimeSource = AuthorizationLifetimeSource.inherited(docMetadata.storedAuthorizationLifetime)
 			if case .deferred(let model, _, let authorized) = outcome {
-				let authorizedData = try JSONEncoder().encode(AuthorizedRequestData(from: authorized, lifetimeSource: lifetimeSource))
+				let authorizedData = try JSONEncoder().encode(AuthorizedRequestData(from: authorized, lifetimeSource: lifetimeSource, authorizationServer: docMetadata.storedAuthorizationServer, dpopKeySource: docMetadata.storedDPoPKeySource ?? .configuration))
 				let metadata = docMetadata.replacingAuthorizedRequestData(authorizedData)
 				let updated = WalletStorage.Document(id: deferredDoc.id, docType: deferredDoc.docType, docDataFormat: deferredDoc.docDataFormat, data: try JSONEncoder().encode(model), docKeyInfo: deferredDoc.docKeyInfo, createdAt: deferredDoc.createdAt, modifiedAt: Date(), metadata: try JSONEncoder().encode(metadata), displayName: deferredDoc.displayName, status: .deferred)
 				try await endIssueDocument(updated, batch: nil)
@@ -1119,7 +1119,7 @@ public actor OpenId4VciService {
 				return updated
 			}
 			guard case .issued(_, _, _, _) = outcome else { return deferredDoc }
-			return try await finalizeIssuing(issueOutcome: outcome, docType: deferredDoc.docType, format: deferredDoc.docDataFormat, issueReq: issueReq, deleteId: nil, issuer: issuer, lifetimeSource: lifetimeSource)
+			return try await finalizeIssuing(issueOutcome: outcome, docType: deferredDoc.docType, format: deferredDoc.docDataFormat, issueReq: issueReq, deleteId: nil, issuer: issuer, lifetimeSource: lifetimeSource, authorizationServer: docMetadata.storedAuthorizationServer, dpopKeySource: docMetadata.storedDPoPKeySource ?? .configuration)
 		} catch {
 			await logIssuanceFailure(ids: [deferredDoc.id], error: error)
 			throw error
@@ -1204,7 +1204,7 @@ public actor OpenId4VciService {
 			var issueReq = try await prepareIssuing(id: pendingDoc.id, docTypeIdentifier: docTypeIdentifier, displayName: nil, credentialOptions: usedCredentialOptions, keyOptions: keyOptions, disablePrompt: true, promptMessage: nil)
 			let (outcome, issuer) = try await resumePendingIssuance(pendingDoc: pendingDoc, webUrl: webUrl, issueReq: &issueReq)
 			if case .pending(_) = outcome { return pendingDoc }
-			let res = try await finalizeIssuing(issueOutcome: outcome, docType: pendingDoc.docType, format: pendingDoc.docDataFormat, issueReq: issueReq, deleteId: nil, issuer: issuer)
+			let res = try await finalizeIssuing(issueOutcome: outcome, docType: pendingDoc.docType, format: pendingDoc.docDataFormat, issueReq: issueReq, deleteId: nil, issuer: issuer, dpopKeySource: .configuration)
 			return res
 		} catch {
 			await logIssuanceFailure(ids: [pendingDoc.id], error: error)
@@ -1342,8 +1342,12 @@ public actor OpenId4VciService {
 		}
 	}
 
-	func finalizeIssuing(issueOutcome: IssuanceOutcome, docType: String?, format: DocDataFormat, issueReq: IssueRequest, deleteId: String?, issuer: (any IssuerType)? = nil, issuerName: String? = nil, issuerIdentifier: String? = nil, issuerLogoUrl: String? = nil, transactionId: String? = nil, lifetimeSource: AuthorizationLifetimeSource = .authorization) async throws -> WalletStorage.Document  {
+	func finalizeIssuing(issueOutcome: IssuanceOutcome, docType: String?, format: DocDataFormat, issueReq: IssueRequest, deleteId: String?, issuer: (any IssuerType)? = nil, issuerName: String? = nil, issuerIdentifier: String? = nil, issuerLogoUrl: String? = nil, transactionId: String? = nil, lifetimeSource: AuthorizationLifetimeSource = .authorization, authorizationServer: URL? = nil, dpopKeySource: DPoPKeySource? = nil) async throws -> WalletStorage.Document  {
 		let transactionId = transactionId ?? issueReq.id
+		var authorizationServer = authorizationServer
+		if authorizationServer == nil, let issuer = issuer as? Issuer {
+			authorizationServer = await issuer.authorizationServerMetadata.issuerURL
+		}
 		var issuedNotificationId: String? = nil
 		var issuedAuthorizedRequest: AuthorizedRequest? = nil
 		if issuanceLogs[transactionId] == nil {
@@ -1366,7 +1370,7 @@ public actor OpenId4VciService {
 				guard dataPairs.first != nil else { throw WalletError(description: "Empty issued data array", code: .internalError) }
 				try Self.validateIssuedCredentialTypes(dataPairs.map(\.data), format: format, configuration: cc)
 				dataToSave = issueOutcome.getDataToSave(index: 0, format: format)
-				docMetadata = cc.convertToDocMetadata(authorized: authorized, lifetimeSource: lifetimeSource, keyOptions: issueReq.keyOptions, credentialOptions: issueReq.credentialOptions)
+				docMetadata = cc.convertToDocMetadata(authorized: authorized, lifetimeSource: lifetimeSource, authorizationServer: authorizationServer, dpopKeySource: dpopKeySource, keyOptions: issueReq.keyOptions, credentialOptions: issueReq.credentialOptions)
 				mandatoryClaims = cc.claims.filter { $0.mandatory == true }.map(\.path)
 				let docTypeOrVctOrScope = docType ?? cc.docType ?? cc.scope ?? ""
 				dkInfo.batchSize = dataPairs.count
@@ -1378,7 +1382,7 @@ public actor OpenId4VciService {
 				}
 			case .deferred(let deferredIssuanceModel, let cc, let authorized):
 				dataToSave = try JSONEncoder().encode(deferredIssuanceModel)
-				docMetadata = cc.convertToDocMetadata(authorized: authorized, lifetimeSource: lifetimeSource, keyOptions: issueReq.keyOptions, credentialOptions: issueReq.credentialOptions)
+				docMetadata = cc.convertToDocMetadata(authorized: authorized, lifetimeSource: lifetimeSource, authorizationServer: authorizationServer, dpopKeySource: dpopKeySource, keyOptions: issueReq.keyOptions, credentialOptions: issueReq.credentialOptions)
 				docTypeToSave = docType ?? "DEFERRED"
 				displayName = cc.display.getName(uiCulture)
 			case .pending(let pendingAuthModel):
