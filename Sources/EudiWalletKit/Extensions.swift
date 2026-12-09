@@ -194,30 +194,18 @@ extension Array where Element == DocClaimMetadata {
 	}
 }
 
-/// Which DPoP key the access and refresh tokens are bound to.
-enum DPoPKeySource: String, Codable, Sendable {
-	/// The per-issuer key from the wallet configuration (`OpenId4VciConfiguration.dpopKey`).
-	case configuration
-	/// The per-issuer key in the credential's secure area (wallet-app issuance, e.g. the PID).
-	case credentialSecureArea
-}
-
 /// Codable wrapper to persist the essential fields of AuthorizedRequest
 struct AuthorizedRequestData: Codable {
 	let accessToken: IssuanceAccessToken
 	let refreshToken: IssuanceRefreshToken?
 	let timeStamp: TimeInterval
 	let authorizationLifetime: AuthorizationLifetime?
-	let authorizationServer: URL?
-	let dpopKeySource: DPoPKeySource?
 
-	init(from authorized: AuthorizedRequest, lifetimeSource: AuthorizationLifetimeSource = .authorization, authorizationServer: URL? = nil, dpopKeySource: DPoPKeySource? = nil) {
+	init(from authorized: AuthorizedRequest, lifetimeSource: AuthorizationLifetimeSource = .authorization) {
 		self.accessToken = authorized.accessToken
 		self.refreshToken = authorized.refreshToken
 		self.timeStamp = authorized.timeStamp
 		self.authorizationLifetime = lifetimeSource.lifetime(for: authorized)
-		self.authorizationServer = authorizationServer
-		self.dpopKeySource = dpopKeySource
 	}
 
 	func toAuthorizedRequest() -> AuthorizedRequest {
@@ -226,9 +214,9 @@ struct AuthorizedRequestData: Codable {
 }
 
 extension CredentialConfiguration {
-	func convertToDocMetadata(authorized: AuthorizedRequest? = nil, lifetimeSource: AuthorizationLifetimeSource = .authorization, authorizationServer: URL? = nil, dpopKeySource: DPoPKeySource? = nil, keyOptions: KeyOptions? = nil, credentialOptions: CredentialOptions? = nil) -> DocMetadata {
+	func convertToDocMetadata(authorized: AuthorizedRequest? = nil, lifetimeSource: AuthorizationLifetimeSource = .authorization, keyOptions: KeyOptions? = nil, credentialOptions: CredentialOptions? = nil) -> DocMetadata {
 		let claimMetadata = claims.map(\.metadata)
-		let authorizedRequestData: Data? = if let authorized { try? JSONEncoder().encode(AuthorizedRequestData(from: authorized, lifetimeSource: lifetimeSource, authorizationServer: authorizationServer, dpopKeySource: dpopKeySource)) } else { nil }
+		let authorizedRequestData: Data? = if let authorized { try? JSONEncoder().encode(AuthorizedRequestData(from: authorized, lifetimeSource: lifetimeSource)) } else { nil }
 		let resolvedDocType = docType ?? vct ?? ""
 		return DocMetadata(credentialIssuerIdentifier: credentialIssuerIdentifier, configurationIdentifier: configurationIdentifier.value, docType: resolvedDocType, display: display, issuerDisplay: issuerDisplay, claims: claimMetadata, authorizedRequestData: authorizedRequestData, keyOptions: keyOptions, credentialOptions: credentialOptions)
 	}
@@ -236,19 +224,9 @@ extension CredentialConfiguration {
 
 extension DocMetadata {
 	var storedAuthorizationLifetime: AuthorizationLifetime? {
-		storedAuthorizedRequestData?.authorizationLifetime
-	}
-
-	var storedAuthorizationServer: URL? {
-		storedAuthorizedRequestData?.authorizationServer
-	}
-
-	var storedDPoPKeySource: DPoPKeySource? {
-		storedAuthorizedRequestData?.dpopKeySource
-	}
-
-	private var storedAuthorizedRequestData: AuthorizedRequestData? {
-		authorizedRequestData.flatMap { try? JSONDecoder().decode(AuthorizedRequestData.self, from: $0) }
+		authorizedRequestData
+			.flatMap { try? JSONDecoder().decode(AuthorizedRequestData.self, from: $0) }?
+			.authorizationLifetime
 	}
 
 	func replacingAuthorizedRequestData(_ data: Data) -> DocMetadata {
