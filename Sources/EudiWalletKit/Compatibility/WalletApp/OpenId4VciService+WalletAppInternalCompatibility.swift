@@ -24,8 +24,8 @@ extension OpenId4VciService {
 		)
 	}
 
-	func attachKeyAttestation(to constructor: DPoPConstructor?) async -> DPoPConstructorType? {
-		guard let constructor, let provider = config.keyAttestationsConfig?.walletAttestationsProvider else { return constructor }
+	func attachKeyAttestation(to constructor: DPoPConstructor?, authorizationServerNonce: String?) async -> DPoPConstructorType? {
+		guard let constructor, authorizationServerNonce != nil, let provider = config.keyAttestationsConfig?.walletAttestationsProvider else { return constructor }
 		do {
 			let wte = try await provider.getKeysAttestation(keys: [constructor.jwk], nonce: nil)
 			let keyAttestationJWT = try KeyAttestationJWT(jwt: wte)
