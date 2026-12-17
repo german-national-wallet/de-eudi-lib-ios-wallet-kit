@@ -744,8 +744,9 @@ public final class EudiWallet: ObservableObject, @unchecked Sendable {
 			guard let dkid = docKeyInfos[doc0.id], let dki = DocKeyInfo(from: dkid) else { docKeyInfos[doc0.id] = nil; continue }
 			let kbi = try await SecureAreaRegistry.shared.get(name: dki.secureAreaName).getKeyBatchInfo(id: doc0.id)
 			// Read the stored document: a model has no expiry once its credentials are used up.
-			guard let validUntil = StorageManager.validUntil(doc: doc0) else { docKeyInfos[doc0.id] = nil; continue }
-			guard validUntil >= .now else {
+			let validUntil = StorageManager.validUntil(doc: doc0)
+			guard validUntil != nil || StorageManager.omitsExpiry(doc: doc0) else { docKeyInfos[doc0.id] = nil; continue }
+			if let validUntil, validUntil < .now {
 				if await !keep(doc0) { docKeyInfos[doc0.id] = nil }
 				continue
 			}

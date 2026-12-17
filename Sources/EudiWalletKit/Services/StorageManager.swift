@@ -223,6 +223,12 @@ public final class StorageManager: ObservableObject, @unchecked Sendable {
 		}
 	}
 
+	/// An SD-JWT may leave out `exp`: such a document does not expire.
+	static func omitsExpiry(doc: WalletStorage.Document) -> Bool {
+		guard doc.docDataFormat == .sdjwt, let claims = SdJwtUtils.recreateSdJwtClaims(docData: doc.data) else { return false }
+		return !claims.json["exp"].exists()
+	}
+
 	public func getDocIdsToPresentInfo(documents: [WalletStorage.Document]? = nil) async throws -> [String: DocPresentInfo] {
 		try await getDocIdsToPresentInfo(documents: documents, includingIds: [], uiCulture: nil)
 	}
