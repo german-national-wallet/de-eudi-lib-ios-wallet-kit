@@ -25,6 +25,27 @@ struct ExpiredSingleCredentialTests {
         #expect(parameters.documentData[valid.id] != nil)
     }
 
+    @Test("An SD-JWT without exp is offered while credentials remain", arguments: [CredentialPolicy.rotateUse, .oneTimeUse])
+    func presentsWithoutExpiry(policy: CredentialPolicy) async throws {
+        let storage = ExpiryTestStorage()
+        let wallet = try makeWallet(storage: storage)
+        let document = try await makeDocument(policy: policy, expiresAt: nil)
+        await storage.set([document])
+        try await wallet.loadAllDocuments()
+
+        let (parameters, candidates) = try await wallet.prepareServiceDataParameters()
+        #expect(candidates.map(\.id) == [document.id])
+        #expect(parameters.documentData[document.id] == document.data)
+        #expect(parameters.docKeyInfos[document.id] != nil)
+
+        if policy == .oneTimeUse {
+            _ = try await ExpiryTestSecureArea.shared.updateKeyBatchInfo(id: document.id, keyIndex: 0)
+            let (after, remaining) = try await wallet.prepareServiceDataParameters()
+            #expect(remaining.isEmpty)
+            #expect(after.documentData[document.id] == nil)
+        }
+    }
+
     @Test("Consent for a document type offers only the unexpired credential")
     @MainActor
     func excludesExpiredCredentialFromConsent() async throws {
@@ -76,7 +97,7 @@ struct ExpiredSingleCredentialTests {
     }
 
     // A stored SD-JWT PID from the fixture with one credential, expiring at the given time.
-    private func makeDocument(policy: CredentialPolicy, expiresAt: Date) async throws -> WalletStorage.Document {
+    private func makeDocument(policy: CredentialPolicy, expiresAt: Date?) async throws -> WalletStorage.Document {
         let id = UUID().uuidString
         _ = try await ExpiryTestSecureArea.shared.createKeyBatch(id: id, credentialOptions: .init(credentialPolicy: policy, batchSize: 1), keyOptions: .init(curve: .P256))
         let source = try #require(Data(name: "sjwt-pid-python", ext: "txt", from: Bundle.module))
@@ -84,7 +105,7 @@ struct ExpiredSingleCredentialTests {
         var jwt = parts[0].components(separatedBy: ".")
         let payloadData = try #require(Data(base64URLEncoded: jwt[1]))
         var payload = try #require(JSONSerialization.jsonObject(with: payloadData) as? [String: Any])
-        payload["exp"] = Int(expiresAt.timeIntervalSince1970)
+        payload["exp"] = expiresAt.map { Int($0.timeIntervalSince1970) }
         jwt[1] = try JSONSerialization.data(withJSONObject: payload).base64URLEncodedString()
         parts[0] = jwt.joined(separator: ".")
         let keyInfo = DocKeyInfo(secureAreaName: ExpiryTestSecureArea.name, batchSize: 1, credentialPolicy: policy).toData()
