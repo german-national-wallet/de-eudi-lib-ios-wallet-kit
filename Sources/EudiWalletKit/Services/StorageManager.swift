@@ -215,11 +215,15 @@ public final class StorageManager: ObservableObject, @unchecked Sendable {
 		return DocClaimsModel(configuration: configuration)
 	}
 
-	/// Expiry of a stored document, whether or not its credentials are used up.
+	/// Expiry of a stored document, whether or not its credentials are used up. Nil if the document can't be read.
+	/// An SD-JWT VC without `exp` doesn't expire, so it is valid until `.distantFuture`.
 	static func validUntil(doc: WalletStorage.Document) -> Date? {
 		switch doc.docDataFormat {
-		case .cbor: (try? IssuerSigned(data: doc.data.bytes))?.validUntil
-		case .sdjwt: SdJwtUtils.recreateSdJwtClaims(docData: doc.data)?.json["exp"].double.map { Date(timeIntervalSince1970: $0) }
+		case .cbor: return (try? IssuerSigned(data: doc.data.bytes))?.validUntil
+		case .sdjwt:
+			guard let claims = SdJwtUtils.recreateSdJwtClaims(docData: doc.data)?.json else { return nil }
+			guard claims["exp"].exists() else { return .distantFuture }
+			return claims["exp"].double.map { Date(timeIntervalSince1970: $0) }
 		}
 	}
 
