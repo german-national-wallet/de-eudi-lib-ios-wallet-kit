@@ -55,7 +55,6 @@ public final class OpenId4VpService: @unchecked Sendable, PresentationService {
 	var parsedTransactionData: [PresentationTransactionData] = []
 	var credentialSelections: CredentialSelectionSetOptions = [:]
 	var transactionEligibleDocumentIds: Set<String> = []
-	/// Documents that can be matched but not signed with until they are renewed.
 	var documentIdsNeedingRenewal = Set<Document.ID>()
 	var transactionAssignments: [String: [TransactionDataProcessor.Assignment]] = [:]
 	/// Typed transaction data for each presentation option and wallet document.
@@ -291,7 +290,6 @@ public final class OpenId4VpService: @unchecked Sendable, PresentationService {
 		catch { logger.error("Failed to dispatch error response", metadata: ["error": "\(error.localizedDescription, sensitivity: .sensitive)"]) }
 	}
 
-	/// Clear the matches of the received request, so that only a later rematch allows an accepted response. Declining still works.
 	func clearMatches() throws {
 		try beginRequestOperation()
 		defer { endRequestOperation() }
@@ -308,7 +306,6 @@ public final class OpenId4VpService: @unchecked Sendable, PresentationService {
 		return resolved
 	}
 
-	/// Match the received request again with new transfer data, for example after documents were renewed.
 	func matchRequestAgain(with parameters: InitializeTransferData, documentIdsNeedingRenewal: Set<Document.ID>) async throws -> [UserRequestInfo] {
 		try beginRequestOperation()
 		defer { endRequestOperation() }

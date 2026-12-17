@@ -1342,7 +1342,6 @@ public actor OpenId4VciService {
 		}
 	}
 
-	/// The issuer can return a credential for only a prefix of the keys in the request.
 	static func removeUnusedIssuanceKeys(for request: IssueRequest, credentialCount: Int) async throws {
 		let secureArea = request.secureArea
 		let keyStorage = await secureArea.getStorage()
