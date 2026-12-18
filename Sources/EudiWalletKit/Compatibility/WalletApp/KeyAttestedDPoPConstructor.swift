@@ -42,12 +42,13 @@ final class KeyAttestedDPoPConstructor: DPoPConstructorType {
 			JWTClaimNames.issuedAt: Int(Date().timeIntervalSince1970.rounded()),
 			JWTClaimNames.htm: Self.method,
 			JWTClaimNames.htu: endpoint.absoluteString,
-			JWTClaimNames.jwtId: UUID().uuidString,
-			Self.keyAttestationClaim: keyAttestation.jws.compactSerializedString
+			JWTClaimNames.jwtId: UUID().uuidString
 		]
 		nonce.map { claims[JWTClaimNames.nonce] = $0.value }
 		if let data = accessToken?.data(using: .utf8) {
 			claims[JWTClaimNames.ath] = Data(SHA256.hash(data: data)).base64URLEncodedString()
+		} else {
+			claims[Self.keyAttestationClaim] = keyAttestation.jws.compactSerializedString
 		}
 
 		guard let signatureAlgorithm = SignatureAlgorithm(rawValue: algorithm.name) else {

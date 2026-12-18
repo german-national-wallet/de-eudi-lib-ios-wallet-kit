@@ -370,7 +370,7 @@ extension OpenId4VciService {
 				keyOptions: await Self.dpopKeyOptions(dpopKeyOptions ?? config.dpopKeyOptions, keyId: privateKeyId, authorizationServerNonce: dpopNonce),
 				context: localAuthenticationContext
 			)
-			dpopConstructor = await attachKeyAttestation(to: popConstructor)
+			dpopConstructor = await attachKeyAttestation(to: popConstructor, authorizationServerNonce: dpopNonce)
 		}
 		let vciConfig = try await config.toOpenId4VCIConfig(
 			credentialIssuerId: offer.credentialIssuerIdentifier.url.absoluteString,
